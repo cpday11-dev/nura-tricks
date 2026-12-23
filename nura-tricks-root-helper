@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Privileged helper for Nura Tricks (invoked via pkexec only when needed).
+
+Configures rootless container prerequisites (overlay/fuse kernel modules,
+/etc/subuid & /etc/subgid ranges, container registry defaults) on immutable
+Nura Duranium hosts.
+"""
+
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+USERNAME_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
+
+
+def emit_progress(pct: int, message: str) -> None:
+    print(f"@@PROGRESS:{pct}:{message}", flush=True)
+
+
+def atomic_write_text(path: Path, text: str, mode: int = 0o644) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp_name, mode)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def ensure_subid_entry(path: Path, username: str, span: int = 65536) -> bool:
+    """Ensure `username` has a non-overlapping subordinate ID range in /etc/subuid or /etc/subgid."""
+    existing_lines = []
+    used_ranges = []
+    if path.exists():
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            existing_lines.append(raw)
+            stripped = raw.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            parts = stripped.split(":")
+            if len(parts) >= 3:
+                if parts[0] == username:
+                    return False
+                try:
+                    start = int(parts[1])
+                    length = int(parts[2])
+                    used_ranges.append((start, start + length))
+                except ValueError:
+                    pass
+
+    candidate = 100000
+    while any(not (candidate + span <= s or candidate >= e) for s, e in used_ranges):
+        candidate += span
+
+    existing_lines.append(f"{username}:{candidate}:{span}")
+    atomic_write_text(path, "\n".join(existing_lines) + "\n", 0o644)
+    return True
+
+
+def cmd_ensure_runtime(username: str) -> int:
+    if not USERNAME_RE.match(username) or username == "root":
+        print(f"Invalid target username: {username}", file=sys.stderr)
+        return 2
+
+    try:
+        pw = pwd.getpwnam(username)
+    except KeyError:
+        print(f"User does not exist: {username}", file=sys.stderr)
+        return 2
+
+    if pw.pw_uid < 1000:
+        print(f"Refusing to configure container subids for system UID {pw.pw_uid}", file=sys.stderr)
+        return 2
+
+    emit_progress(15, "正在加载容器内核模块…")
+    for mod in ("overlay", "fuse"):
+        subprocess.run(["modprobe", "-q", mod], check=False)
+
+    modules_conf = Path("/etc/modules-load.d/nura-tricks.conf")
+    if not modules_conf.exists():
+        atomic_write_text(modules_conf, "overlay\nfuse\n", 0o644)
+
+    required_bins = ("distrobox", "podman", "newuidmap", "fuse-overlayfs", "curl")
+    missing = [b for b in required_bins if shutil.which(b) is None]
+    if missing:
+        print(
+            f"Immutable host is missing required container binaries: {', '.join(missing)}",
+            file=sys.stderr,
+        )
+        return 1
+
+    emit_progress(65, "正在配置无根容器 UID/GID 映射…")
+    subuid_added = ensure_subid_entry(Path("/etc/subuid"), username)
+    subgid_added = ensure_subid_entry(Path("/etc/subgid"), username)
+    if subuid_added or subgid_added:
+        print(f"Configured /etc/subuid & /etc/subgid for {username}.", flush=True)
+
+    reg_conf = Path("/etc/containers/registries.conf.d/50-nura-tricks.conf")
+    if not reg_conf.exists():
+        atomic_write_text(
+            reg_conf,
+            'unqualified-search-registries = ["quay.io", "docker.io"]\n',
+            0o644,
+        )
+
+    emit_progress(100, "容器运行环境已就绪。")
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) != 3 or sys.argv[1] != "ensure-runtime":
+        print("Usage: root-helper ensure-runtime USERNAME", file=sys.stderr)
+        return 2
+
+    if os.geteuid() != 0 and os.environ.get("NURA_TRICKS_ALLOW_NONROOT_TEST") != "1":
+        print("root-helper must be executed as root (via pkexec).", file=sys.stderr)
+        return 1
+
+    return cmd_ensure_runtime(sys.argv[2])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

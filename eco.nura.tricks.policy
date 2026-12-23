@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Nura</vendor>
+  <vendor_url>https://nura.eco</vendor_url>
+  <icon_name>eco.nura.Tricks</icon_name>
+
+  <action id="eco.nura.tricks.manage">
+    <description>Prepare Nura container runtime</description>
+    <description xml:lang="zh_CN">准备容器运行环境权限</description>
+    <message>Authentication is required to configure rootless container permissions.</message>
+    <message xml:lang="zh_CN">需要输入管理员密码来配置无根容器运行环境权限。</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/nura-tricks/root-helper</annotate>
+    <annotate key="org.freedesktop.policykit.exec.allow_gui">false</annotate>
+  </action>
+</policyconfig>

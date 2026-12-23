@@ -1,0 +1,17 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Nura Tricks
+Name[zh_CN]=Nura Tricks
+GenericName=Container & App Manager
+GenericName[zh_CN]=容器与应用助手
+Comment=Configure container China mirror and install Antigravity, ChatGPT, DSH Desktop and Steam
+Comment[zh_CN]=配置容器国内源，一键安装 Antigravity、ChatGPT、DSH Desktop 和 Steam
+Icon=eco.nura.Tricks
+Exec=nura-tricks
+TryExec=nura-tricks
+Terminal=false
+Categories=System;PackageManager;
+Keywords=tricks;mirror;tuna;tsinghua;container;distrobox;ai;antigravity;chatgpt;dsh;deepseek;steam;arm64;源;清华;容器;
+StartupNotify=true
+SingleMainWindow=true

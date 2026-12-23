@@ -1,0 +1,1697 @@
+#!/usr/bin/env python3
+"""User-space AI application & mirror status manager for Nura Tricks.
+
+Installed to /usr/libexec/nura-tricks/ai-manager.py (and symlinked at /usr/bin/nura-ai-apps).
+Zero external Python dependencies (uses Python 3 standard library only).
+"""
+
+import hashlib
+import http.client
+import json
+import os
+import re
+import shlex
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import zipfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+CATALOG_PATHS = [
+    Path.home() / ".config/nura-tricks/apps.json",
+    Path("/usr/share/nura-tricks/apps.json"),
+    Path(__file__).resolve().parent / "apps.json",
+]
+
+REPOS_PATH = Path("/etc/apk/repositories")
+REPOS_BACKUP_PATH = Path("/etc/apk/repositories.nura-orig")
+USER_MIRROR_MARKER = Path.home() / ".config/nura-tricks/mirror-mode"
+SYS_MIRROR_MARKER = Path("/etc/nura-tricks/mirror-mode")
+LEGACY_MIRROR_MARKER = Path("/etc/nura-launchpad/mirror-mode")
+STATE_DIR = Path.home() / ".local/share/nura-tricks"
+STATE_FILE = STATE_DIR / "state.json"
+DESKTOP_DIR = Path.home() / ".local/share/applications"
+ICON_DIR = Path.home() / ".local/share/icons"
+USER_AGENT = "nura-tricks/1.1 (Linux; aarch64; Nura)"
+
+PMOS_REPO_RE = re.compile(
+    r"^\s*(?:@[A-Za-z0-9._-]+\s+)?https?://(?P<host>[^/\s]+)/postmarket[Oo][Ss]/(?P<subpath>[^\s]+?)/?\s*$"
+)
+ALPINE_REPO_RE = re.compile(
+    r"^\s*(?:@[A-Za-z0-9._-]+\s+)?https?://(?P<host>[^/\s]+)(?:/alpine)?/(?P<branch>edge|v\d+\.\d+)/(?P<comp>main|community|testing)/?\s*$"
+)
+
+
+def emit_progress(pct: int, message: str) -> None:
+    print(f"@@PROGRESS:{max(0, min(100, int(pct)))}:{message}", flush=True)
+
+
+def emit_step(message: str) -> None:
+    print(f"@@STEP:{message}", flush=True)
+
+
+def load_catalog() -> Dict[str, Any]:
+    env_path = os.environ.get("NURA_TRICKS_CATALOG")
+    if env_path and Path(env_path).exists():
+        return json.loads(Path(env_path).read_text(encoding="utf-8"))
+    for path in CATALOG_PATHS:
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+    raise FileNotFoundError("Could not find nura-launchpad apps.json catalog")
+
+
+def load_state() -> Dict[str, Any]:
+    if not STATE_FILE.exists():
+        return {"apps": {}}
+    try:
+        data = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            data.setdefault("apps", {})
+            return data
+    except Exception:
+        pass
+    return {"apps": {}}
+
+
+def save_state(state: Dict[str, Any]) -> None:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".state.", dir=str(STATE_DIR))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp_name, STATE_FILE)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def read_container_mirror_mode(
+    user_marker: Path = USER_MIRROR_MARKER,
+    sys_marker: Path = SYS_MIRROR_MARKER,
+    legacy_marker: Path = LEGACY_MIRROR_MARKER,
+) -> str:
+    for path in (user_marker, sys_marker, legacy_marker):
+        if path.exists():
+            try:
+                val = path.read_text(encoding="utf-8").strip().lower()
+                if val in ("tuna", "official"):
+                    return val
+            except OSError:
+                pass
+    return "tuna"
+
+
+def write_container_mirror_mode(mode: str, user_marker: Path = USER_MIRROR_MARKER) -> None:
+    if mode not in ("tuna", "official"):
+        raise ValueError(f"Unsupported mirror mode: {mode}")
+    user_marker.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".mirror-mode.", dir=str(user_marker.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(f"{mode}\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_name, user_marker)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def inspect_alpine_mirrors(
+    user_marker: Path = USER_MIRROR_MARKER,
+    sys_marker: Path = SYS_MIRROR_MARKER,
+    legacy_marker: Path = LEGACY_MIRROR_MARKER,
+) -> Dict[str, Any]:
+    pref = read_container_mirror_mode(user_marker, sys_marker, legacy_marker)
+    if pref == "tuna":
+        summary = "容器内部国内源 · 清华大学 TUNA (Ubuntu 24.04 ARM64)"
+        preview = (
+            "# Host OS: Nura Duranium (immutable /usr, updated via OTA)\n"
+            "# Container (nura-ai) Ubuntu APT mirror:\n"
+            "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/"
+        )
+    else:
+        summary = "容器内部官方源 · Ubuntu Official (ports.ubuntu.com)"
+        preview = (
+            "# Host OS: Nura Duranium (immutable /usr, updated via OTA)\n"
+            "# Container (nura-ai) Ubuntu APT mirror:\n"
+            "http://ports.ubuntu.com/ubuntu-ports/"
+        )
+    return {
+        "mode": pref,
+        "summary": summary,
+        "alpine_count": 0,
+        "alpine_tuna_count": 0,
+        "pmos_count": 0,
+        "pmos_tuna_count": 0,
+        "total_count": 0,
+        "tuna_count": 1 if pref == "tuna" else 0,
+        "backup_exists": user_marker.exists(),
+        "repositories_text": preview,
+    }
+
+def user_has_subids(username: str) -> bool:
+    for p in (Path("/etc/subuid"), Path("/etc/subgid")):
+        if not p.exists():
+            return False
+        found = False
+        try:
+            for line in p.read_text(encoding="utf-8").splitlines():
+                if line.strip().startswith(f"{username}:"):
+                    found = True
+                    break
+        except OSError:
+            return False
+        if not found:
+            return False
+    return True
+
+
+def is_runtime_ready() -> bool:
+    username = os.environ.get("USER") or ""
+    if not username:
+        try:
+            import pwd
+            username = pwd.getpwuid(os.geteuid()).pw_name
+        except Exception:
+            username = "user"
+    return (
+        shutil.which("distrobox") is not None
+        and shutil.which("podman") is not None
+        and shutil.which("newuidmap") is not None
+        and user_has_subids(username)
+    )
+
+
+def container_exists(name: str) -> bool:
+    if shutil.which("podman") is None:
+        return False
+    proc = subprocess.run(
+        ["podman", "container", "exists", name],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return proc.returncode == 0
+
+
+APT_ENV_PREFIX = (
+    "DEBIAN_FRONTEND=noninteractive "
+    "DEBIAN_PRIORITY=critical "
+    "DEBCONF_NONINTERACTIVE_SEEN=true "
+    "UCF_FORCE_CONFNEW=1 "
+    "NEEDRESTART_MODE=a"
+)
+APT_NONINTERACTIVE_FLAGS = (
+    '-o Acquire::Retries=5 '
+    '-o Dpkg::Options::="--force-confdef" '
+    '-o Dpkg::Options::="--force-confnew" '
+    "-y"
+)
+
+
+def run_in_container(container_name: str, bash_script: str, stream: bool = False) -> Tuple[int, str]:
+    cmd = ["distrobox", "enter", "--no-workdir", container_name, "--", "bash", "-lc", bash_script]
+    if stream:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        lines: List[str] = []
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            clean = line.rstrip("\r\n")
+            print(clean, flush=True)
+            lines.append(clean)
+        rc = proc.wait()
+        return rc, "\n".join(lines)
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    return proc.returncode, (proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")
+
+
+def run_host_streaming(cmd: List[str]) -> int:
+    print(f"$ {' '.join(cmd)}", flush=True)
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line.rstrip("\r\n"), flush=True)
+    return proc.wait()
+
+
+def normalize_version(ver: str) -> str:
+    v = (ver or "").strip()
+    if v.startswith(("v", "V")) and len(v) > 1 and v[1].isdigit():
+        v = v[1:]
+    # Strip epoch if present (e.g. 1:2.0 -> 2.0) for display consistency; comparator keeps full info
+    return v
+
+
+def _version_key(ver: str) -> Tuple[int, List[Tuple[int, Any]]]:
+    """Compare Debian/SemVer-like versions cleanly, handling pre-release suffixes like -rc.5 or -next."""
+    v = normalize_version(ver)
+    epoch = 0
+    if ":" in v:
+        ep, rest = v.split(":", 1)
+        if ep.isdigit():
+            epoch = int(ep)
+            v = rest
+    # Normalize Debian's ~prerelease (e.g. 2.0.29~next) to match SemVer -prerelease (2.0.29-next)
+    v = re.sub(r"~(alpha|beta|rc|pre|next)\b", r"-\1", v, flags=re.IGNORECASE)
+    # Split off debian revision/prerelease while keeping numeric comparisons accurate
+    tokens = re.findall(r"\d+|[A-Za-z]+|~", v)
+    parsed: List[Tuple[int, Any]] = []
+    for tok in tokens:
+        if tok == "~":
+            parsed.append((-2, ""))
+        elif tok.isdigit():
+            parsed.append((1, int(tok)))
+        else:
+            low = tok.lower()
+            # Prerelease tags sort below final releases when compared against numeric parts
+            if low in ("alpha", "beta", "rc", "pre", "next"):
+                parsed.append((-1, low))
+            else:
+                parsed.append((0, low))
+    return epoch, parsed
+
+
+def compare_versions(v1: str, v2: str) -> int:
+    """Return -1 if v1 < v2, 0 if equal, 1 if v1 > v2."""
+    n1 = normalize_version(v1)
+    n2 = normalize_version(v2)
+    if n1 == n2:
+        return 0
+    k1 = _version_key(n1)
+    k2 = _version_key(n2)
+    if k1[0] != k2[0]:
+        return -1 if k1[0] < k2[0] else 1
+    l1, l2 = k1[1], k2[1]
+    for a, b in zip(l1, l2):
+        if a != b:
+            return -1 if a < b else 1
+    if len(l1) == len(l2):
+        return 0
+    # Longer version is newer unless the extra segment is a prerelease marker (e.g., 1.0-rc1 < 1.0)
+    extra = l1[len(l2)] if len(l1) > len(l2) else l2[len(l1)]
+    is_prerelease_extra = extra[0] < 0
+    if len(l1) > len(l2):
+        return -1 if is_prerelease_extra else 1
+    return 1 if is_prerelease_extra else -1
+
+
+def parse_apt_packages_max_version(packages_text: str, pkg_name: str) -> Optional[str]:
+    """Parse a Debian Packages index and return the highest Version for pkg_name."""
+    best: Optional[str] = None
+    cur_pkg: Optional[str] = None
+    cur_ver: Optional[str] = None
+
+    def flush() -> None:
+        nonlocal best
+        if cur_pkg == pkg_name and cur_ver:
+            if best is None or compare_versions(cur_ver, best) > 0:
+                best = cur_ver
+
+    for raw in packages_text.splitlines() + [""]:
+        line = raw.strip()
+        if not line:
+            flush()
+            cur_pkg = None
+            cur_ver = None
+        elif line.startswith("Package:"):
+            cur_pkg = line.split(":", 1)[1].strip()
+        elif line.startswith("Version:"):
+            cur_ver = line.split(":", 1)[1].strip()
+    return best
+
+
+def parse_sha256sums(text: str, filename: str) -> Optional[str]:
+    """Extract expected SHA256 hex digest for filename from a SHA256SUMS.txt file."""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            digest = parts[0].lower()
+            name = parts[-1].lstrip("*")
+            if name == filename or os.path.basename(name) == filename:
+                if re.fullmatch(r"[0-9a-f]{64}", digest):
+                    return digest
+    return None
+
+
+TRANSIENT_HTTP_ERRORS = (
+    urllib.error.URLError,
+    socket.gaierror,
+    TimeoutError,
+    OSError,
+    http.client.HTTPException,
+)
+
+
+def _is_retryable_http_error(exc: Exception) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in (408, 425, 429, 500, 502, 503, 504)
+    return isinstance(exc, TRANSIENT_HTTP_ERRORS)
+
+
+def http_get_text(url: str, timeout: int = 20, max_attempts: int = 5) -> str:
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, max_attempts + 1):
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "application/vnd.github+json, text/plain, */*",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", errors="replace")
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= max_attempts or not _is_retryable_http_error(exc):
+                raise
+            delay = min(6.0, 1.5 * attempt)
+            print(
+                f"[WARN] Network retry {attempt}/{max_attempts - 1} for {url}: {exc}",
+                flush=True,
+            )
+            time.sleep(delay)
+    assert last_exc is not None
+    raise last_exc
+
+
+def download_file_with_progress(
+    url: str,
+    dest: Path,
+    label: str,
+    pct_start: int,
+    pct_end: int,
+    max_attempts: int = 6,
+) -> None:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    emit_progress(pct_start, f"正在连接并下载 {label}…")
+    expected_total = 0
+    last_pct = pct_start
+    chunk_size = 256 * 1024
+    last_exc: Optional[Exception] = None
+
+    for attempt in range(1, max_attempts + 1):
+        existing = dest.stat().st_size if dest.exists() else 0
+        if expected_total > 0 and existing == expected_total:
+            emit_progress(pct_end, f"{label} 下载完成。")
+            return
+        if expected_total > 0 and existing > expected_total:
+            dest.unlink(missing_ok=True)
+            existing = 0
+
+        headers = {"User-Agent": USER_AGENT}
+        if existing > 0:
+            headers["Range"] = f"bytes={existing}-"
+
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=45) as resp:
+                status = getattr(resp, "status", 200)
+                if existing > 0 and status == 206:
+                    mode = "ab"
+                    downloaded = existing
+                    cr = resp.headers.get("Content-Range") or ""
+                    m_cr = re.search(r"/(\d+)$", cr)
+                    if m_cr:
+                        expected_total = int(m_cr.group(1))
+                    else:
+                        cl = int(resp.headers.get("Content-Length") or 0)
+                        if cl > 0:
+                            expected_total = existing + cl
+                else:
+                    mode = "wb"
+                    downloaded = 0
+                    cl = int(resp.headers.get("Content-Length") or 0)
+                    if cl > 0:
+                        expected_total = cl
+
+                with open(dest, mode) as out:
+                    while True:
+                        chunk = resp.read(chunk_size)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        downloaded += len(chunk)
+                        if expected_total > 0:
+                            ratio = min(1.0, downloaded / expected_total)
+                            pct = int(pct_start + ratio * (pct_end - pct_start))
+                            if pct > last_pct:
+                                mb_done = downloaded / (1024 * 1024)
+                                mb_tot = expected_total / (1024 * 1024)
+                                emit_progress(pct, f"正在下载 {label} ({mb_done:.1f} / {mb_tot:.1f} MB)…")
+                                last_pct = pct
+
+            if expected_total > 0 and downloaded < expected_total:
+                raise http.client.IncompleteRead(b"", expected_total - downloaded)
+
+            emit_progress(pct_end, f"{label} 下载完成。")
+            return
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416 and existing > 0:
+                if expected_total > 0 and existing == expected_total:
+                    emit_progress(pct_end, f"{label} 下载完成。")
+                    return
+                dest.unlink(missing_ok=True)
+                last_exc = exc
+                continue
+            last_exc = exc
+            if attempt >= max_attempts or not _is_retryable_http_error(exc):
+                raise
+            delay = min(8.0, 2.0 * attempt)
+            print(
+                f"[WARN] Download retry {attempt}/{max_attempts - 1} for {label}: {exc}",
+                flush=True,
+            )
+            emit_step(f"网络波动，正在继续下载 {label}（重试 {attempt}/{max_attempts - 1}）…")
+            time.sleep(delay)
+        except Exception as exc:
+            last_exc = exc
+            if attempt >= max_attempts or not _is_retryable_http_error(exc):
+                raise
+            delay = min(8.0, 2.0 * attempt)
+            print(
+                f"[WARN] Download retry {attempt}/{max_attempts - 1} for {label}: {exc}",
+                flush=True,
+            )
+            emit_step(f"网络波动，正在继续下载 {label}（重试 {attempt}/{max_attempts - 1}）…")
+            time.sleep(delay)
+
+    assert last_exc is not None
+    raise last_exc
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            buf = f.read(1024 * 1024)
+            if not buf:
+                break
+            h.update(buf)
+    return h.hexdigest().lower()
+
+
+def container_running(name: str) -> bool:
+    if shutil.which("podman") is None:
+        return False
+    proc = subprocess.run(
+        ["podman", "inspect", "--type", "container", "--format", "{{.State.Status}}", name],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+    )
+    return proc.returncode == 0 and proc.stdout.strip() == "running"
+
+
+def query_installed_deb_packages(container_name: str, candidate_names: List[str]) -> Dict[str, str]:
+    """Query installed deb versions inside running container_name in one fast podman exec call."""
+    if not container_running(container_name) or not candidate_names:
+        return {}
+    cmd = [
+        "podman", "exec", container_name,
+        "dpkg-query", "-W", "-f=${Package}\t${Status}\t${Version}\n",
+    ] + sorted(set(candidate_names))
+    proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+    installed: Dict[str, str] = {}
+    for line in (proc.stdout or "").splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3 and "install ok installed" in parts[1]:
+            installed[parts[0].strip()] = parts[2].strip()
+    return installed
+
+
+def parse_steam_vdf_manifest(text: str) -> Dict[str, Any]:
+    """Parse Valve client-update VDF manifest (e.g. steam_client_linuxarm64)."""
+    version = ""
+    packages: Dict[str, Dict[str, str]] = {}
+    current_pkg: Optional[str] = None
+    depth = 0
+    kv_re = re.compile(r'^\s*"([^"]+)"\s+"([^"]*)"\s*$')
+    sec_re = re.compile(r'^\s*"([^"]+)"\s*$')
+    pending_key: Optional[str] = None
+
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s or s.startswith("//"):
+            continue
+        if s == "{":
+            depth += 1
+            if depth == 2 and pending_key:
+                current_pkg = pending_key
+                packages[current_pkg] = {}
+            pending_key = None
+            continue
+        if s == "}":
+            if depth == 2:
+                current_pkg = None
+            depth = max(0, depth - 1)
+            continue
+        m_kv = kv_re.match(raw)
+        if m_kv:
+            k, v = m_kv.group(1), m_kv.group(2)
+            if depth == 1 and k == "version" and not version:
+                version = v
+            elif depth == 2 and current_pkg is not None:
+                packages[current_pkg][k] = v
+            continue
+        m_sec = sec_re.match(raw)
+        if m_sec:
+            pending_key = m_sec.group(1)
+
+    return {"version": version, "packages": packages}
+
+
+def extract_steam_zip_safe(zip_path: Path, dest_dir: Path) -> None:
+    """Extract Valve zip archive normalizing Windows backslashes and preserving Unix modes/symlinks."""
+    dest_root = dest_dir.resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            norm_name = info.filename.replace("\\", "/").lstrip("/")
+            if not norm_name or norm_name.endswith("/"):
+                if norm_name:
+                    target_dir = (dest_root / norm_name).resolve()
+                    if str(target_dir).startswith(str(dest_root)):
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                continue
+            target = (dest_root / norm_name).resolve()
+            if not str(target).startswith(str(dest_root) + os.sep):
+                raise RuntimeError(f"Unsafe zip entry path: {info.filename}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            unix_mode = (info.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(unix_mode):
+                link_target = zf.read(info).decode("utf-8", errors="replace")
+                if target.exists() or target.is_symlink():
+                    target.unlink()
+                os.symlink(link_target, target)
+            else:
+                if target.is_symlink():
+                    target.unlink()
+                with zf.open(info, "r") as src, open(target, "wb") as dst:
+                    shutil.copyfileobj(src, dst, length=256 * 1024)
+                perm = unix_mode & 0o777
+                if perm:
+                    os.chmod(target, perm)
+
+
+def rewrite_ubuntu_sources_text(text: str, use_tuna: bool) -> str:
+    """Switch Ubuntu 24.04 ARM64 DEB822/list sources between ports.ubuntu.com and TUNA."""
+    if use_tuna:
+        text = re.sub(
+            r"https?://ports\.ubuntu\.com/ubuntu-ports/?",
+            "https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/",
+            text,
+        )
+    else:
+        text = re.sub(
+            r"https?://mirrors\.tuna\.tsinghua\.edu\.cn/ubuntu-ports/?",
+            "http://ports.ubuntu.com/ubuntu-ports/",
+            text,
+        )
+    return text
+
+
+def is_host_using_tuna(mirror_info: Dict[str, Any]) -> bool:
+    return (
+        mirror_info.get("mode") == "tuna"
+        or mirror_info.get("alpine_tuna_count", 0) > 0
+        or mirror_info.get("pmos_tuna_count", 0) > 0
+    )
+
+
+def build_pre_init_tuna_hook() -> str:
+    """Return a quote-free, backslash-free hook safe across distrobox-create and distrobox-init evals."""
+    return (
+        "sed -i "
+        "-e s,http://ports.ubuntu.com/ubuntu-ports,http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports,g "
+        "-e s,https://ports.ubuntu.com/ubuntu-ports,http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports,g "
+        "-e s,http://archive.ubuntu.com/ubuntu,http://mirrors.tuna.tsinghua.edu.cn/ubuntu,g "
+        "-e s,https://archive.ubuntu.com/ubuntu,http://mirrors.tuna.tsinghua.edu.cn/ubuntu,g "
+        "-e s,http://security.ubuntu.com/ubuntu,http://mirrors.tuna.tsinghua.edu.cn/ubuntu,g "
+        "-e s,https://security.ubuntu.com/ubuntu,http://mirrors.tuna.tsinghua.edu.cn/ubuntu,g "
+        "/etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list 2>/dev/null || true"
+    )
+
+
+def sync_container_apt_mirror(container_name: str, use_tuna: bool) -> int:
+    if not container_exists(container_name):
+        return 0
+    mode_str = "tuna" if use_tuna else "official"
+    emit_step(
+        "正在同步运行环境软件源到清华源…"
+        if use_tuna
+        else "正在恢复运行环境默认软件源…"
+    )
+    script = f"""
+set -e
+USE_TUNA="{mode_str}"
+for f in /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list; do
+    [ -f "$f" ] || continue
+    if [ "$USE_TUNA" = "tuna" ]; then
+        if [ -f /etc/ssl/certs/ca-certificates.crt ]; then
+            TARGET_PORTS="https://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports"
+            TARGET_MAIN="https://mirrors.tuna.tsinghua.edu.cn/ubuntu"
+        else
+            TARGET_PORTS="http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports"
+            TARGET_MAIN="http://mirrors.tuna.tsinghua.edu.cn/ubuntu"
+        fi
+        sudo sed -i -E \
+            -e "s|https?://ports\\.ubuntu\\.com/ubuntu-ports|$TARGET_PORTS|g" \
+            -e "s|https?://(archive|security)\\.ubuntu\\.com/ubuntu|$TARGET_MAIN|g" \
+            "$f"
+    else
+        sudo sed -i -E \
+            -e "s|https?://mirrors\\.tuna\\.tsinghua\\.edu\\.cn/ubuntu-ports|http://ports.ubuntu.com/ubuntu-ports|g" \
+            -e "s|https?://mirrors\\.tuna\\.tsinghua\\.edu\\.cn/ubuntu|http://archive.ubuntu.com/ubuntu|g" \
+            "$f"
+    fi
+done
+sudo apt-get update -qq || true
+"""
+    rc, _ = run_in_container(container_name, script, stream=True)
+    return rc
+
+
+def container_setup_done(container_name: str) -> bool:
+    if not container_exists(container_name):
+        return False
+    if container_running(container_name):
+        proc = subprocess.run(
+            ["podman", "exec", container_name, "test", "-e", "/.containersetupdone"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return proc.returncode == 0
+    state = load_state()
+    return bool(state.get("container_initialized") or state.get("apps"))
+
+
+def run_container_init_with_live_logs(container_name: str) -> int:
+    """Run initial `distrobox enter` while streaming `podman logs -f` so UI shows live apt/dpkg progress."""
+    stop_evt = threading.Event()
+    log_proc_holder: List[Optional[subprocess.Popen]] = [None]
+
+    def tail_container_logs() -> None:
+        # Wait briefly until container starts running so podman logs attaches cleanly
+        for _ in range(40):
+            if stop_evt.is_set():
+                return
+            st = subprocess.run(
+                ["podman", "inspect", "--type", "container", "--format", "{{.State.Status}}", container_name],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            if st.returncode == 0 and st.stdout.strip() == "running":
+                break
+            time.sleep(0.25)
+
+        if stop_evt.is_set():
+            return
+
+        proc = subprocess.Popen(
+            ["podman", "logs", "-f", container_name],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        log_proc_holder[0] = proc
+        assert proc.stdout is not None
+        get_re = re.compile(r"^Get:(\d+)\s+\S+\s+\S+\s+(\S+)")
+        unpack_count = 0
+        setup_count = 0
+        for raw in proc.stdout:
+            if stop_evt.is_set():
+                break
+            line = raw.rstrip("\r\n")
+            if not line:
+                continue
+            m_get = get_re.match(line)
+            if m_get:
+                num = int(m_get.group(1))
+                pkg = m_get.group(2)
+                pct = min(33, 24 + num // 18)
+                emit_progress(pct, f"正在准备运行环境：下载组件 ({num})…")
+                print(line, flush=True)
+            elif line.startswith("Unpacking "):
+                unpack_count += 1
+                if unpack_count == 1 or unpack_count % 10 == 0:
+                    emit_progress(34, f"正在准备运行环境：解压组件 ({unpack_count})…")
+                print(line, flush=True)
+            elif line.startswith("Setting up "):
+                setup_count += 1
+                if setup_count == 1 or setup_count % 10 == 0:
+                    emit_progress(36, f"正在准备运行环境：配置组件 ({setup_count})…")
+                print(line, flush=True)
+            elif line.startswith("distrobox:") or "Err:" in line or "Error" in line:
+                print(line, flush=True)
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    thread = threading.Thread(target=tail_container_logs, daemon=True)
+    thread.start()
+    try:
+        rc, _ = run_in_container(container_name, "true", stream=True)
+        return rc
+    finally:
+        stop_evt.set()
+        lp = log_proc_holder[0]
+        if lp is not None and lp.poll() is None:
+            try:
+                lp.terminate()
+            except Exception:
+                pass
+        thread.join(timeout=3)
+
+
+def ensure_container_ready(catalog: Dict[str, Any]) -> None:
+    if not is_runtime_ready():
+        raise RuntimeError("Distrobox / Podman runtime is not ready. Please authorize runtime setup first.")
+
+    cfg = catalog["container"]
+    cname = cfg["name"]
+    mirror_info = inspect_alpine_mirrors()
+    use_tuna = is_host_using_tuna(mirror_info)
+
+    just_created = False
+    if not container_exists(cname):
+        images = cfg.get("images") or (cfg.get("images_china") if use_tuna else cfg.get("images_global")) or [
+            "quay.io/toolbx/ubuntu-toolbox:24.04",
+            "docker.io/library/ubuntu:24.04",
+        ]
+        # Switch Ubuntu APT mirror BEFORE distrobox-init downloads its ~160 base packages.
+        pre_init_hook = build_pre_init_tuna_hook()
+        created = False
+        last_err = ""
+        for idx, img in enumerate(images):
+            emit_progress(12 + idx * 4, "正在下载运行环境镜像…")
+            create_cmd = [
+                "distrobox", "create",
+                "--name", cname,
+                "--image", img,
+                "--yes",
+                "--pull",
+                "--no-entry",
+            ]
+            if use_tuna:
+                create_cmd += ["--pre-init-hooks", pre_init_hook]
+            rc = run_host_streaming(create_cmd)
+            if rc == 0 and container_exists(cname):
+                created = True
+                just_created = True
+                break
+            last_err = f"Failed to pull {img} (exit {rc})"
+            print(f"[WARN] {last_err}, trying next image...", flush=True)
+
+        if not created:
+            raise RuntimeError(f"Unable to create Ubuntu 24.04 container: {last_err}")
+
+    if just_created or not container_setup_done(cname):
+        emit_progress(24, "首次安装正在初始化运行环境，请稍等片刻…")
+        rc = run_container_init_with_live_logs(cname)
+        if rc != 0:
+            raise RuntimeError(f"Container initialization failed (exit {rc})")
+
+        if use_tuna:
+            emit_progress(37, "正在把运行环境切换到清华源…")
+            sync_container_apt_mirror(cname, True)
+
+        emit_progress(39, "正在安装显示与图形基础组件…")
+        base_pkgs = " ".join(shlex.quote(p) for p in cfg.get("base_packages", []))
+        rc, _ = run_in_container(
+            cname,
+            f"sudo env {APT_ENV_PREFIX} apt-get -o Acquire::Retries=5 update < /dev/null && "
+            f"sudo env {APT_ENV_PREFIX} apt-get install {APT_NONINTERACTIVE_FLAGS} --no-install-recommends {base_pkgs} < /dev/null",
+            stream=True,
+        )
+        if rc != 0:
+            raise RuntimeError(f"Failed installing base container graphics dependencies (exit {rc})")
+        st = load_state()
+        st["container_initialized"] = True
+        save_state(st)
+    else:
+        st = load_state()
+        if not st.get("container_initialized"):
+            st["container_initialized"] = True
+            save_state(st)
+        emit_progress(20, "运行环境已就绪，开始安装…")
+        if use_tuna:
+            chk_rc, chk_out = run_in_container(
+                cname,
+                "grep -E '(ports|archive|security)\\.ubuntu\\.com' /etc/apt/sources.list.d/ubuntu.sources /etc/apt/sources.list 2>/dev/null || true",
+                stream=False,
+            )
+            if chk_rc == 0 and chk_out.strip():
+                emit_progress(26, "正在把运行环境切换到清华源…")
+                sync_container_apt_mirror(cname, True)
+
+
+def fetch_github_latest_release(repo: str, asset_regex: str, checksum_asset: str) -> Dict[str, Any]:
+    data = json.loads(http_get_text(f"https://api.github.com/repos/{repo}/releases/latest", timeout=25))
+    tag = data.get("tag_name") or ""
+    assets = data.get("assets") or []
+    pat = re.compile(asset_regex)
+    deb_asset = None
+    sum_asset = None
+    for a in assets:
+        name = a.get("name", "")
+        if pat.match(name) and deb_asset is None:
+            deb_asset = a
+        if checksum_asset and name == checksum_asset:
+            sum_asset = a
+    deb_sha256 = ""
+    if deb_asset:
+        raw_digest = str(deb_asset.get("digest") or "").strip().lower()
+        if raw_digest.startswith("sha256:"):
+            cand_hash = raw_digest.split(":", 1)[1].strip()
+            if re.fullmatch(r"[0-9a-f]{64}", cand_hash):
+                deb_sha256 = cand_hash
+    return {
+        "tag": tag,
+        "version": normalize_version(tag),
+        "deb_name": deb_asset.get("name") if deb_asset else "",
+        "deb_url": deb_asset.get("browser_download_url") if deb_asset else "",
+        "deb_sha256": deb_sha256,
+        "checksum_url": sum_asset.get("browser_download_url") if sum_asset else "",
+    }
+
+
+def query_latest_version_for_app(app: Dict[str, Any]) -> Tuple[str, Optional[Dict[str, Any]]]:
+    strategy = app["strategy"]
+    try:
+        if strategy in ("apt_repo", "deb_with_apt"):
+            idx_url = app.get("packages_index_url", "")
+            if idx_url:
+                txt = http_get_text(idx_url, timeout=20)
+                ver = parse_apt_packages_max_version(txt, app["deb_package"])
+                return (ver or ""), None
+        elif strategy == "github_release_deb":
+            rel = fetch_github_latest_release(
+                app["github_repo"],
+                app["asset_regex"],
+                app.get("checksum_asset", ""),
+            )
+            return rel.get("version", ""), rel
+        elif strategy == "steam_arm64_cdn":
+            manifest = parse_steam_vdf_manifest(http_get_text(app["manifest_url"], timeout=20))
+            return manifest.get("version", ""), manifest
+    except Exception as exc:
+        print(f"[WARN] Failed checking latest version for {app['id']}: {exc}", file=sys.stderr)
+    return "", None
+
+
+def export_app_desktop_entry(container_name: str, app: Dict[str, Any], deb_pkg: str) -> Dict[str, str]:
+    """Discover installed .desktop & icons inside container, copy icons to host, and create Wayland launcher."""
+    emit_progress(92, f"正在为 {app['name']} 创建桌面图标…")
+    DESKTOP_DIR.mkdir(parents=True, exist_ok=True)
+    ICON_DIR.mkdir(parents=True, exist_ok=True)
+
+    probe_script = f"""
+python3 - <<'PY'
+import configparser, json, os, shutil, subprocess
+pkg = {json.dumps(deb_pkg)}
+files = subprocess.run(["dpkg", "-L", pkg], capture_output=True, text=True).stdout.splitlines()
+desktop_files = [f for f in files if f.startswith("/usr/share/applications/") and f.endswith(".desktop")]
+info = {{"desktop": "", "name": "", "comment": "", "exec_bin": "", "icon": "", "categories": "", "wm_class": "", "copied_icons": []}}
+
+for df in desktop_files:
+    if not os.path.isfile(df):
+        continue
+    data = {{}}
+    in_entry = False
+    with open(df, "r", encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            s = line.strip()
+            if s.startswith("["):
+                in_entry = (s == "[Desktop Entry]")
+                continue
+            if in_entry and "=" in s:
+                k, v = s.split("=", 1)
+                data.setdefault(k.strip(), v.strip())
+    if data.get("NoDisplay", "").lower() == "true":
+        continue
+    info["desktop"] = df
+    info["name"] = data.get("Name", "")
+    info["comment"] = data.get("Comment", "")
+    info["icon"] = data.get("Icon", "")
+    info["categories"] = data.get("Categories", "")
+    info["wm_class"] = data.get("StartupWMClass", "")
+    raw_exec = data.get("Exec", "")
+    if raw_exec:
+        import shlex
+        parts = shlex.split(raw_exec)
+        if parts and parts[0] == "env":
+            parts = [p for p in parts[1:] if "=" not in p]
+        if parts:
+            info["exec_bin"] = parts[0]
+    break
+
+# Copy package icons to shared $HOME/.local/share/icons/
+home_icons = os.path.expanduser("~/.local/share/icons")
+for f in files:
+    if not os.path.isfile(f):
+        continue
+    if f.startswith("/usr/share/icons/"):
+        rel = f[len("/usr/share/icons/"):]
+        dst = os.path.join(home_icons, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(f, dst)
+        info["copied_icons"].append(dst)
+    elif f.startswith("/usr/share/pixmaps/") and f.lower().endswith((".png", ".svg")):
+        dst = os.path.join(home_icons, "hicolor", "256x256", "apps", os.path.basename(f))
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(f, dst)
+        info["copied_icons"].append(dst)
+
+print(json.dumps(info))
+PY
+"""
+    rc, out = run_in_container(container_name, probe_script, stream=False)
+    meta: Dict[str, Any] = {}
+    if rc == 0:
+        for line in reversed(out.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    meta = json.loads(line)
+                    break
+                except Exception:
+                    pass
+
+    exec_bin = meta.get("exec_bin") or app["fallback_exec"]
+    icon_name = meta.get("icon") or ""
+    if not icon_name or (icon_name.startswith("/") and not Path(icon_name).exists()):
+        icon_name = app.get("fallback_icon_path", "eco.nura.Launchpad")
+
+    desktop_name = app["name"]
+    desktop_comment = meta.get("comment") or app["description"]
+    categories = meta.get("categories") or "Network;Utility;Development;"
+    if not categories.endswith(";"):
+        categories += ";"
+    wm_class = meta.get("wm_class") or ""
+
+    desktop_path = DESKTOP_DIR / f"nura-ai-{app['id']}.desktop"
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Version=1.5",
+        f"Name={desktop_name}",
+        f"Name[zh_CN]={desktop_name}",
+        f"Comment={desktop_comment}",
+        f"Comment[zh_CN]={app['description_zh']}",
+        f"Icon={icon_name}",
+        f"Exec=/usr/bin/nura-ai-apps launch {app['id']} %U",
+        "TryExec=/usr/bin/nura-ai-apps",
+        "Terminal=false",
+        f"Categories={categories}",
+    ]
+    if wm_class:
+        lines.append(f"StartupWMClass={wm_class}")
+
+    desktop_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(desktop_path, 0o644)
+
+    for refresh_cmd in (
+        ["update-desktop-database", str(DESKTOP_DIR)],
+        ["kbuildsycoca6"],
+    ):
+        if shutil.which(refresh_cmd[0]):
+            subprocess.run(refresh_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    return {
+        "deb_package": deb_pkg,
+        "exec_bin": exec_bin,
+        "desktop_file": str(desktop_path),
+    }
+
+
+def export_steam_desktop_entry(app: Dict[str, Any], steam_bin: Path, version: str) -> Dict[str, str]:
+    emit_progress(92, "正在为 Steam 创建桌面图标…")
+    DESKTOP_DIR.mkdir(parents=True, exist_ok=True)
+    icon_dst = ICON_DIR / "hicolor" / "scalable" / "apps" / "steam.svg"
+    icon_dst.parent.mkdir(parents=True, exist_ok=True)
+    fallback_icon = Path(app.get("fallback_icon_path", "/usr/share/nura-tricks/icons/app-steam.svg"))
+    icon_field = str(fallback_icon)
+    if fallback_icon.exists():
+        shutil.copy2(fallback_icon, icon_dst)
+        icon_field = "steam"
+
+    desktop_path = DESKTOP_DIR / f"nura-ai-{app['id']}.desktop"
+    lines = [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Version=1.5",
+        "Name=Steam",
+        "Name[zh_CN]=Steam",
+        "Comment=Valve Native ARM64 Steam Client",
+        "Comment[zh_CN]=Valve 原生 Linux ARM64 Steam 客户端",
+        f"Icon={icon_field}",
+        f"Exec=/usr/bin/nura-ai-apps launch {app['id']} %U",
+        "TryExec=/usr/bin/nura-ai-apps",
+        "Terminal=false",
+        "Categories=Game;",
+        "StartupWMClass=steam",
+    ]
+    desktop_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(desktop_path, 0o644)
+
+    for refresh_cmd in (["update-desktop-database", str(DESKTOP_DIR)], ["kbuildsycoca6"]):
+        if shutil.which(refresh_cmd[0]):
+            subprocess.run(refresh_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    return {
+        "deb_package": "",
+        "exec_bin": str(steam_bin),
+        "desktop_file": str(desktop_path),
+        "installed_version": version,
+    }
+
+
+def install_or_upgrade_steam_arm64(catalog: Dict[str, Any], app: Dict[str, Any]) -> int:
+    cname = catalog["container"]["name"]
+    deps = app.get("container_deps") or []
+    if deps:
+        emit_progress(42, "正在安装 Steam 所需的图形与音频组件…")
+        deps_q = " ".join(shlex.quote(p) for p in deps)
+        rc, _ = run_in_container(
+            cname,
+            f"set -euo pipefail; "
+            f"sudo env {APT_ENV_PREFIX} apt-get -o Acquire::Retries=5 update < /dev/null && "
+            f"sudo env {APT_ENV_PREFIX} apt-get install {APT_NONINTERACTIVE_FLAGS} --no-install-recommends {deps_q} < /dev/null; "
+            f"if [ ! -e /usr/lib/aarch64-linux-gnu/libvpx.so.6 ]; then "
+            f"  for cand in /usr/lib/aarch64-linux-gnu/libvpx.so.12 /usr/lib/aarch64-linux-gnu/libvpx.so.9; do "
+            f"    if [ -e \"$cand\" ]; then "
+            f"      sudo ln -sf \"$cand\" /usr/lib/aarch64-linux-gnu/libvpx.so.6; "
+            f"      break; "
+            f"    fi; "
+            f"  done; "
+            f"fi",
+            stream=True,
+        )
+        if rc != 0:
+            return rc
+
+    emit_progress(50, "正在获取最新 Steam 安装包信息…")
+    manifest = parse_steam_vdf_manifest(http_get_text(app["manifest_url"], timeout=25))
+    version = manifest.get("version") or "unknown"
+    pkgs_map = manifest.get("packages") or {}
+    want_pkgs = app.get("manifest_packages") or [
+        "bins_linuxarm64_linuxarm64",
+        "sdl3_linuxarm64_linuxarm64",
+        "steam_linuxarm64",
+        "resource_linuxarm64_linuxarm64",
+    ]
+    cdn_base = app.get("cdn_base_url", "https://client-update.steamstatic.com/").rstrip("/") + "/"
+    steam_root = Path.home() / ".local/share/Steam"
+    steam_root.mkdir(parents=True, exist_ok=True)
+
+    cache_base = Path.home() / ".cache"
+    cache_base.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="nura-steam-dl-", dir=str(cache_base)) as tmpdir:
+        total_items = len(want_pkgs)
+        for idx, pkg_key in enumerate(want_pkgs):
+            entry = pkgs_map.get(pkg_key)
+            if not entry or not entry.get("file"):
+                print(f"[WARN] Manifest missing optional package {pkg_key}, skipping.", flush=True)
+                continue
+            remote_file = entry["file"]
+            expected_sha2 = (entry.get("sha2") or "").lower()
+            pct_a = 52 + int(idx * (34 / max(1, total_items)))
+            pct_b = 52 + int((idx + 1) * (34 / max(1, total_items)))
+            dl_path = Path(tmpdir) / os.path.basename(remote_file)
+            download_file_with_progress(cdn_base + remote_file, dl_path, "Steam", pct_a, pct_b)
+            if expected_sha2:
+                actual_sha2 = sha256_file(dl_path)
+                if actual_sha2 != expected_sha2:
+                    raise RuntimeError(
+                        f"SHA256 mismatch for {remote_file}: expected={expected_sha2}, actual={actual_sha2}"
+                    )
+                print(f"SHA256 verified OK: {pkg_key}", flush=True)
+            emit_step("正在解压 Steam 文件…")
+            extract_steam_zip_safe(dl_path, steam_root)
+
+    emit_progress(88, "正在配置 Steam 启动文件…")
+    rt_dir = steam_root / "steamrtarm64"
+    exec_names = [
+        "steam",
+        "steamwebhelper",
+        "steamwebhelper.sh",
+        "gldriverquery",
+        "vulkandriverquery",
+        "steamsysinfo",
+        "reaper",
+        "steam_monitor",
+        "gameoverlayui",
+        "fossilize_replay",
+        "steamerrorreporter",
+        "streaming_client",
+    ]
+    for name in exec_names:
+        p = rt_dir / name
+        if p.is_file():
+            os.chmod(p, p.stat().st_mode | 0o111)
+    if (steam_root / "steam.sh").is_file():
+        os.chmod(steam_root / "steam.sh", (steam_root / "steam.sh").stat().st_mode | 0o111)
+
+    steamrt64_link = steam_root / "steamrt64"
+    if steamrt64_link.is_symlink() or steamrt64_link.exists():
+        if steamrt64_link.is_symlink():
+            steamrt64_link.unlink()
+    if not steamrt64_link.exists() and rt_dir.is_dir():
+        os.symlink(rt_dir, steamrt64_link)
+    (steam_root / ".steam-enable-steamrt64-client").touch()
+
+    pkg_dir = steam_root / "package"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    (pkg_dir / "nura_arm64_version").write_text(version + "\n", encoding="utf-8")
+
+    dot_steam = Path.home() / ".steam"
+    dot_steam.mkdir(parents=True, exist_ok=True)
+    for link_name, target in (
+        ("steam", steam_root),
+        ("root", steam_root),
+    ):
+        lp = dot_steam / link_name
+        if lp.is_symlink():
+            lp.unlink()
+        if not lp.exists():
+            os.symlink(target, lp)
+    if (steam_root / "linuxarm64").is_dir():
+        lp = dot_steam / "sdkarm64"
+        if lp.is_symlink():
+            lp.unlink()
+        if not lp.exists():
+            os.symlink(steam_root / "linuxarm64", lp)
+
+    steam_bin = rt_dir / "steam"
+    if not steam_bin.is_file():
+        raise RuntimeError(f"Expected ARM64 Steam binary not found at {steam_bin}")
+
+    exported = export_steam_desktop_entry(app, steam_bin, version)
+    state = load_state()
+    state["apps"][app["id"]] = exported
+    save_state(state)
+
+    emit_progress(100, "Steam 已安装完成。")
+    return 0
+
+
+def install_or_upgrade_app(catalog: Dict[str, Any], app_id: str, upgrade_only: bool = False) -> int:
+    app = next((a for a in catalog["apps"] if a["id"] == app_id), None)
+    if not app:
+        print(f"Unknown app id: {app_id}", file=sys.stderr)
+        return 2
+
+    cname = catalog["container"]["name"]
+    ensure_container_ready(catalog)
+
+    # Auto-recover if a previous installation was cancelled mid-dpkg.
+    run_in_container(
+        cname,
+        f"sudo env {APT_ENV_PREFIX} dpkg --configure -a --force-confdef --force-confnew < /dev/null || true",
+        stream=False,
+    )
+
+    strategy = app["strategy"]
+    if strategy == "steam_arm64_cdn":
+        return install_or_upgrade_steam_arm64(catalog, app)
+
+    actual_pkg = app["deb_package"]
+
+    if strategy == "apt_repo":
+        emit_progress(48, f"正在配置 {app['name']} 下载源…")
+        key_url = shlex.quote(app["apt_key_url"])
+        key_path = shlex.quote(app["apt_key_path"])
+        list_path = shlex.quote(app["apt_list_path"])
+        repo_line = shlex.quote(app["apt_repo_line"])
+        pkg_q = shlex.quote(actual_pkg)
+        apt_flag = "--only-upgrade" if upgrade_only else ""
+        script = f"""
+set -euo pipefail
+sudo mkdir -p /etc/apt/keyrings
+curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors {key_url} | sudo gpg --dearmor --yes -o {key_path}
+printf '%s\\n' {repo_line} | sudo tee {list_path} > /dev/null
+echo "@@PROGRESS:62:正在刷新软件列表…"
+sudo env {APT_ENV_PREFIX} apt-get -o Acquire::Retries=5 update < /dev/null
+echo "@@PROGRESS:74:正在下载并安装 {app['name']}…"
+sudo env {APT_ENV_PREFIX} apt-get install {APT_NONINTERACTIVE_FLAGS} {apt_flag} {pkg_q} < /dev/null
+"""
+        rc, _ = run_in_container(cname, script, stream=True)
+        if rc != 0:
+            return rc
+
+    elif strategy == "deb_with_apt":
+        pkg_q = shlex.quote(actual_pkg)
+        use_existing_apt = False
+        if upgrade_only:
+            chk_rc, chk_out = run_in_container(
+                cname,
+                "grep -rl 'codex-app-prod/linux/deb' /etc/apt/sources.list.d/ 2>/dev/null || true",
+                stream=False,
+            )
+            if chk_rc == 0 and chk_out.strip():
+                use_existing_apt = True
+
+        if use_existing_apt:
+            emit_progress(55, f"正在更新 {app['name']}…")
+            rc, _ = run_in_container(
+                cname,
+                f"set -euo pipefail; "
+                f"sudo env {APT_ENV_PREFIX} apt-get -o Acquire::Retries=5 update < /dev/null && "
+                f"sudo env {APT_ENV_PREFIX} apt-get install {APT_NONINTERACTIVE_FLAGS} {pkg_q} < /dev/null",
+                stream=True,
+            )
+            if rc != 0:
+                return rc
+        else:
+            cache_base = Path.home() / ".cache"
+            cache_base.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="nura-ai-dl-", dir=str(cache_base)) as tmpdir:
+                os.chmod(tmpdir, 0o755)
+                deb_path = Path(tmpdir) / "chatgpt_arm64.deb"
+                download_file_with_progress(app["latest_deb_url"], deb_path, app["name"], 42, 76)
+                os.chmod(deb_path, 0o644)
+                emit_progress(80, f"正在安装 {app['name']}…")
+                deb_q = shlex.quote(str(deb_path))
+                rc, _ = run_in_container(
+                    cname,
+                    f"set -euo pipefail; "
+                    f"sudo env {APT_ENV_PREFIX} apt-get -o Acquire::Retries=5 update < /dev/null && "
+                    f"sudo env {APT_ENV_PREFIX} apt-get install {APT_NONINTERACTIVE_FLAGS} {deb_q} < /dev/null",
+                    stream=True,
+                )
+                if rc != 0:
+                    return rc
+
+    elif strategy == "github_release_deb":
+        emit_progress(44, f"正在获取 {app['name']} 最新版本…")
+        rel = fetch_github_latest_release(
+            app["github_repo"],
+            app["asset_regex"],
+            app.get("checksum_asset", ""),
+        )
+        if not rel.get("deb_url"):
+            raise RuntimeError(f"Could not find ARM64 .deb asset in {app['github_repo']} latest release.")
+
+        cache_base = Path.home() / ".cache"
+        cache_base.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="nura-ai-dl-", dir=str(cache_base)) as tmpdir:
+            os.chmod(tmpdir, 0o755)
+            deb_name = rel["deb_name"]
+            deb_path = Path(tmpdir) / deb_name
+            download_file_with_progress(
+                rel["deb_url"],
+                deb_path,
+                app["name"],
+                46,
+                74,
+            )
+            os.chmod(deb_path, 0o644)
+
+            expected = rel.get("deb_sha256") or ""
+            if not expected and rel.get("checksum_url"):
+                emit_progress(76, "正在获取校验信息…")
+                sums_txt = http_get_text(rel["checksum_url"], timeout=20)
+                expected = parse_sha256sums(sums_txt, deb_name) or ""
+
+            if expected:
+                emit_progress(77, "正在校验安装包…")
+                actual_hash = sha256_file(deb_path)
+                if actual_hash != expected:
+                    raise RuntimeError(
+                        f"SHA256 verification failed for {deb_name}! "
+                        f"expected={expected}, actual={actual_hash}"
+                    )
+                print(f"SHA256 verified OK: {actual_hash}", flush=True)
+            elif rel.get("checksum_url"):
+                print(f"[WARN] Entry for {deb_name} not found in SHA256SUMS.txt", flush=True)
+
+            # Determine exact Debian package name from the downloaded .deb
+            deb_q = shlex.quote(str(deb_path))
+            pkg_rc, pkg_out = run_in_container(cname, f"dpkg-deb -f {deb_q} Package", stream=False)
+            if pkg_rc == 0 and pkg_out.strip():
+                actual_pkg = pkg_out.strip().splitlines()[-1].strip()
+
+            emit_progress(82, f"正在安装 {app['name']}…")
+            rc, _ = run_in_container(
+                cname,
+                f"set -euo pipefail; "
+                f"sudo env {APT_ENV_PREFIX} apt-get -o Acquire::Retries=5 update < /dev/null && "
+                f"sudo env {APT_ENV_PREFIX} apt-get install {APT_NONINTERACTIVE_FLAGS} {deb_q} < /dev/null",
+                stream=True,
+            )
+            if rc != 0:
+                return rc
+    else:
+        raise RuntimeError(f"Unsupported install strategy: {strategy}")
+
+    exported = export_app_desktop_entry(cname, app, actual_pkg)
+    installed_now = query_installed_deb_packages(cname, [actual_pkg])
+    if actual_pkg in installed_now:
+        exported["installed_version"] = normalize_version(installed_now[actual_pkg])
+
+    state = load_state()
+    state["apps"][app_id] = exported
+    save_state(state)
+
+    emit_progress(100, f"{app['name']} 已安装完成。")
+    return 0
+
+
+def detect_steam_arm64_installed(state: Dict[str, Any]) -> Tuple[bool, str]:
+    steam_bin = Path.home() / ".local/share/Steam/steamrtarm64/steam"
+    if not steam_bin.is_file():
+        return False, ""
+    ver_file = Path.home() / ".local/share/Steam/package/nura_arm64_version"
+    ver = ""
+    if ver_file.is_file():
+        ver = ver_file.read_text(encoding="utf-8", errors="ignore").strip()
+    if not ver:
+        ver = state.get("apps", {}).get("steam", {}).get("installed_version", "")
+    return True, ver
+
+
+def build_status_payload(catalog: Dict[str, Any], check_remote: bool = False) -> Dict[str, Any]:
+    cname = catalog["container"]["name"]
+    mirror = inspect_alpine_mirrors()
+    rt_ready = is_runtime_ready()
+    c_ready = container_setup_done(cname) if rt_ready else False
+    c_running = container_running(cname) if c_ready else False
+
+    state = load_state()
+    candidates: List[str] = []
+    for app in catalog["apps"]:
+        candidates.extend(p for p in app.get("deb_package_candidates", [app.get("deb_package", "")]) if p)
+        saved_pkg = state.get("apps", {}).get(app["id"], {}).get("deb_package")
+        if saved_pkg:
+            candidates.append(saved_pkg)
+
+    installed_map = query_installed_deb_packages(cname, candidates) if c_running else {}
+    state_dirty = False
+    if c_ready and not state.get("container_initialized"):
+        state["container_initialized"] = True
+        state_dirty = True
+
+    apps_out = []
+    for app in catalog["apps"]:
+        app_id = app["id"]
+        saved_entry = state.get("apps", {}).get(app_id, {})
+
+        if app["strategy"] == "steam_arm64_cdn":
+            is_inst, installed_ver = detect_steam_arm64_installed(state)
+            found_pkg = "steam-linuxarm64" if is_inst else ""
+        else:
+            saved_pkg = saved_entry.get("deb_package")
+            check_pkgs = [p for p in ([saved_pkg] + app.get("deb_package_candidates", [app.get("deb_package", "")])) if p]
+            found_pkg = ""
+            installed_ver = ""
+            if c_running:
+                for p in check_pkgs:
+                    if p in installed_map:
+                        found_pkg = p
+                        installed_ver = installed_map[p]
+                        norm_v = normalize_version(installed_ver)
+                        if saved_entry.get("installed_version") != norm_v or saved_entry.get("deb_package") != found_pkg:
+                            state.setdefault("apps", {}).setdefault(app_id, {})["deb_package"] = found_pkg
+                            state["apps"][app_id]["installed_version"] = norm_v
+                            state_dirty = True
+                        break
+            elif c_ready:
+                desktop_exists = (DESKTOP_DIR / f"nura-ai-{app_id}.desktop").is_file()
+                if saved_pkg and desktop_exists:
+                    found_pkg = saved_pkg
+                    installed_ver = saved_entry.get("installed_version", "")
+
+        latest_ver = ""
+        update_avail = False
+        if check_remote:
+            latest_ver, _ = query_latest_version_for_app(app)
+            if found_pkg and installed_ver and latest_ver:
+                update_avail = compare_versions(installed_ver, latest_ver) < 0
+
+        apps_out.append({
+            "id": app_id,
+            "name": app["name"],
+            "name_zh": app["name_zh"],
+            "subtitle": app["subtitle"],
+            "subtitle_zh": app["subtitle_zh"],
+            "description": app["description"],
+            "description_zh": app["description_zh"],
+            "icon_resource": app["icon_resource"],
+            "update_method": app["update_method"],
+            "update_method_zh": app["update_method_zh"],
+            "homepage": app["homepage"],
+            "installed": bool(found_pkg),
+            "installed_package": found_pkg,
+            "installed_version": normalize_version(installed_ver) if installed_ver else "",
+            "latest_version": normalize_version(latest_ver) if latest_ver else "",
+            "update_available": update_avail,
+            "can_launch": bool(found_pkg),
+        })
+
+    if state_dirty:
+        try:
+            save_state(state)
+        except OSError:
+            pass
+
+    return {
+        "mirror": mirror,
+        "runtime": {
+            "ready": rt_ready,
+            "container_ready": c_ready,
+            "container_name": cname,
+            "container_mirror": mirror["mode"] if c_ready else "",
+        },
+        "apps": apps_out,
+    }
+
+
+def cmd_upgrade_all(catalog: Dict[str, Any]) -> int:
+    payload = build_status_payload(catalog, check_remote=True)
+    to_update = [a for a in payload["apps"] if a["installed"] and a["update_available"]]
+    if not to_update:
+        installed = [a for a in payload["apps"] if a["installed"]]
+        if not installed:
+            print("No AI apps are currently installed.", flush=True)
+            return 0
+        print("All installed AI apps are already up to date!", flush=True)
+        return 0
+
+    for idx, app in enumerate(to_update, start=1):
+        emit_step(f"正在更新 ({idx}/{len(to_update)}) {app['name_zh']}…")
+        rc = install_or_upgrade_app(catalog, app["id"], upgrade_only=True)
+        if rc != 0:
+            return rc
+    emit_progress(100, "全部软件都已更新完成。")
+    return 0
+
+
+def cmd_uninstall(catalog: Dict[str, Any], app_id: str) -> int:
+    app = next((a for a in catalog["apps"] if a["id"] == app_id), None)
+    if not app:
+        print(f"Unknown app id: {app_id}", file=sys.stderr)
+        return 2
+
+    cname = catalog["container"]["name"]
+    state = load_state()
+
+    if app["strategy"] == "steam_arm64_cdn":
+        emit_progress(40, "正在卸载 Steam（游戏库和存档会保留）…")
+        steam_root = Path.home() / ".local/share/Steam"
+        rt_dir = steam_root / "steamrtarm64"
+        if rt_dir.is_dir():
+            shutil.rmtree(rt_dir)
+        for item in ("steamrt64", ".steam-enable-steamrt64-client", "steam.sh", "steam_msg.sh"):
+            p = steam_root / item
+            if p.is_symlink() or p.is_file():
+                p.unlink()
+        ver_file = steam_root / "package/nura_arm64_version"
+        if ver_file.is_file():
+            ver_file.unlink()
+    else:
+        saved_pkg = state.get("apps", {}).get(app_id, {}).get("deb_package")
+        pkgs_to_try = list(dict.fromkeys(
+            p for p in ([saved_pkg] + app.get("deb_package_candidates", [app.get("deb_package", "")])) if p
+        ))
+
+        if container_exists(cname):
+            if not container_running(cname):
+                run_in_container(cname, "true", stream=False)
+            installed_map = query_installed_deb_packages(cname, pkgs_to_try)
+            present = [p for p in pkgs_to_try if p in installed_map]
+            if present:
+                emit_progress(35, f"正在卸载 {app['name']} ({', '.join(present)})…")
+                quoted = " ".join(shlex.quote(p) for p in present)
+                rc, _ = run_in_container(
+                    cname,
+                    f"sudo env {APT_ENV_PREFIX} apt-get remove -y {quoted} < /dev/null",
+                    stream=True,
+                )
+                if rc != 0:
+                    return rc
+
+    emit_progress(80, "正在清理桌面快捷方式…")
+    desktop_path = DESKTOP_DIR / f"nura-ai-{app_id}.desktop"
+    if desktop_path.exists():
+        desktop_path.unlink()
+
+    if app_id in state.get("apps", {}):
+        del state["apps"][app_id]
+        save_state(state)
+
+    for refresh_cmd in (["update-desktop-database", str(DESKTOP_DIR)], ["kbuildsycoca6"]):
+        if shutil.which(refresh_cmd[0]):
+            subprocess.run(refresh_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    emit_progress(100, f"{app['name']} 已卸载。")
+    return 0
+
+
+def cmd_launch(catalog: Dict[str, Any], app_id: str, extra_args: List[str]) -> int:
+    app = next((a for a in catalog["apps"] if a["id"] == app_id), None)
+    if not app:
+        print(f"Unknown app id: {app_id}", file=sys.stderr)
+        return 2
+
+    cname = catalog["container"]["name"]
+    if not container_exists(cname):
+        print(f"Container {cname} does not exist yet.", file=sys.stderr)
+        return 1
+
+    state = load_state()
+    if app["strategy"] == "steam_arm64_cdn":
+        steam_root = Path.home() / ".local/share/Steam"
+        rt_dir = steam_root / "steamrtarm64"
+        steam_bin = str(rt_dir / "steam")
+        ld_extra = f"{rt_dir}:{rt_dir / 'libs'}"
+        existing_ld = os.environ.get("LD_LIBRARY_PATH", "")
+        ld_val = f"{ld_extra}:{existing_ld}" if existing_ld else ld_extra
+        cmd = [
+            "distrobox", "enter", "--no-workdir", cname, "--",
+            "env",
+            "SHELL=/bin/bash",
+            "SDL_VIDEODRIVER=wayland,x11",
+            f"LD_LIBRARY_PATH={ld_val}",
+            steam_bin,
+        ] + extra_args
+        os.execvp(cmd[0], cmd)
+        return 0
+
+    exec_bin = state.get("apps", {}).get(app_id, {}).get("exec_bin") or app["fallback_exec"]
+    flags = list(app.get("electron_flags", []))
+    cmd = [
+        "distrobox", "enter", "--no-workdir", cname, "--",
+        "env",
+        "SHELL=/bin/bash",
+        "ELECTRON_OZONE_PLATFORM_HINT=auto",
+        exec_bin,
+    ] + flags + extra_args
+
+    os.execvp(cmd[0], cmd)
+    return 0
+
+
+def main() -> int:
+    if len(sys.argv) < 2:
+        print(
+            "Usage: nura-ai-apps <status | check-updates | install APP | upgrade APP | upgrade-all | uninstall APP | launch APP [args...] | set-container-mirror tuna|official | sync-container-mirror>",
+            file=sys.stderr,
+        )
+        return 2
+
+    catalog = load_catalog()
+    cmd = sys.argv[1]
+
+    if cmd == "status":
+        print(json.dumps(build_status_payload(catalog, check_remote=False), ensure_ascii=False))
+        return 0
+    if cmd == "check-updates":
+        print(json.dumps(build_status_payload(catalog, check_remote=True), ensure_ascii=False))
+        return 0
+    if cmd == "install" and len(sys.argv) == 3:
+        return install_or_upgrade_app(catalog, sys.argv[2], upgrade_only=False)
+    if cmd == "upgrade" and len(sys.argv) == 3:
+        return install_or_upgrade_app(catalog, sys.argv[2], upgrade_only=True)
+    if cmd == "upgrade-all":
+        return cmd_upgrade_all(catalog)
+    if cmd == "uninstall" and len(sys.argv) == 3:
+        return cmd_uninstall(catalog, sys.argv[2])
+    if cmd == "launch" and len(sys.argv) >= 3:
+        return cmd_launch(catalog, sys.argv[2], sys.argv[3:])
+    if cmd == "set-container-mirror" and len(sys.argv) == 3:
+        mode = sys.argv[2].strip().lower()
+        if mode not in ("tuna", "official"):
+            print(f"Unsupported mirror mode: {mode}", file=sys.stderr)
+            return 2
+        emit_progress(25, "正在保存容器软件源设置…" if mode == "tuna" else "正在保存官方源设置…")
+        write_container_mirror_mode(mode)
+        print(f"Saved container mirror preference: {mode} ({USER_MIRROR_MARKER})", flush=True)
+        cname = catalog["container"]["name"]
+        if container_exists(cname):
+            emit_progress(55, "正在同步容器内 Ubuntu APT 软件源…")
+            rc = sync_container_apt_mirror(cname, mode == "tuna")
+            if rc != 0:
+                return rc
+        else:
+            print(f"Container '{cname}' is not created yet; preference will be applied automatically on first app install.", flush=True)
+        emit_progress(100, "容器软件源设置已生效。")
+        return 0
+    if cmd == "sync-container-mirror":
+        mirror = inspect_alpine_mirrors()
+        return sync_container_apt_mirror(catalog["container"]["name"], is_host_using_tuna(mirror))
+
+    print(f"Invalid command or arguments: {' '.join(sys.argv[1:])}", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        sys.exit(1)
